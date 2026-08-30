@@ -13,6 +13,7 @@ from agent.graph import build_graph
 from agent.checkpoint import make_checkpointer
 from agent.runner import drive_to_completion
 from agent.approval import is_recognized_answer
+from agent.generation import format_draft_for_review
 from agent.pending_runs import (
     get_pending_thread_id, mark_pending, mark_resolved,
     PendingRunExistsError, UnknownPendingRunError,
@@ -150,7 +151,30 @@ def _terminal_get_answer(payload: dict) -> str:
     for key, value in payload.items():
         if key in ("kind", "prompt"):
             continue
-        print(f"  {key}: {value}")
+        # A content-generation draft's new_value is stored as
+        # json.dumps(content) (see agent/generation.py) -- readable
+        # enough for the machinery that round-trips it, but not for a
+        # human judging whether a whole new page is fit to write.
+        # Pretty-print it here for DISPLAY only; the payload itself, and
+        # everything downstream of this prompt, still carries the raw
+        # JSON string untouched. Covers both interrupt shapes: apply's
+        # top-level new_value/issue_type, and publish's "fixes" list
+        # (each entry now carries its own issue_type -- see publish()'s
+        # fixes construction in agent/graph.py) -- a page reaching
+        # publish can only have gotten there via generation's apply
+        # gate, but the check is per-entry regardless, not assumed from
+        # one payload-wide flag.
+        if key == "new_value" and payload.get("issue_type") == "page_generation":
+            print(f"  {key}:{format_draft_for_review(value)}")
+        elif key == "fixes":
+            print(f"  {key}:")
+            for fx in value:
+                if fx.get("issue_type") == "page_generation":
+                    print(f"    - {fx['issue_id']}: {fx['field_name']}:{format_draft_for_review(fx['new_value'])}")
+                else:
+                    print(f"    - {fx['issue_id']}: {fx['field_name']} = {fx['new_value']!r}")
+        else:
+            print(f"  {key}: {value}")
     print("=" * 60)
 
     prompt = payload.get("prompt", "Approve? (y/n): ")

@@ -8,8 +8,10 @@ from aem_adapter.base import Issue
 from aem_adapter.mock import MockAEMAdapter
 from llm_client.base import LLMClient
 from agent import audit as audit_module
+from agent import generation_examples as generation_examples_module
 from agent import pending_runs as pending_runs_module
 from agent.checkpoint import make_checkpointer
+from agent.generation import build_generation_graph
 from agent.graph import build_graph
 from agent.runner import drive_to_completion
 
@@ -71,6 +73,7 @@ class RecordingAdapter(MockAEMAdapter):
         super().__init__()
         self.update_field_calls = []
         self.trigger_replication_calls = []
+        self.create_page_calls = []
 
     def update_field(self, site, path, field_name, value):
         self.update_field_calls.append((site, path, field_name, value))
@@ -79,6 +82,10 @@ class RecordingAdapter(MockAEMAdapter):
     def trigger_replication(self, site, path):
         self.trigger_replication_calls.append((site, path))
         return super().trigger_replication(site, path)
+
+    def create_page(self, site, path, content):
+        self.create_page_calls.append((site, path, content))
+        return super().create_page(site, path, content)
 
 
 class FlakyMockAEMAdapter(RecordingAdapter):
@@ -270,6 +277,21 @@ def isolated_audit_log(tmp_path, monkeypatch):
     return log_path
 
 
+@pytest.fixture(autouse=True)
+def isolated_generation_examples(tmp_path, monkeypatch):
+    """
+    Every test gets its own throwaway approved-examples store, never the
+    real generation_examples.json -- same reasoning, and same pattern,
+    as isolated_audit_log above. Autouse so a test can't forget to
+    isolate itself and accidentally read or pollute real approved
+    examples (which, unlike the audit log, actively steers future
+    drafts via few-shot context -- see agent/generation.py).
+    """
+    examples_path = tmp_path / "generation_examples.json"
+    monkeypatch.setattr(generation_examples_module, "GENERATION_EXAMPLES_PATH", str(examples_path))
+    return examples_path
+
+
 @pytest.fixture
 def isolated_main(tmp_path, monkeypatch):
     """
@@ -406,6 +428,53 @@ def run_to_completion():
             if payload.get("kind") == "publish_approval":
                 return publish_answers.get(payload["path"], "n")
             return answers.get(payload["issue_id"], "n")
+
+        return drive_to_completion(app, result, config, get_answer)
+
+    return _run
+
+
+@pytest.fixture
+def build_generation_app():
+    """
+    Factory fixture: build_generation_app(adapter, llm_client) ->
+    compiled generation graph, backed by a fresh in-memory checkpointer
+    -- the generation-pipeline counterpart to build_app above. Same
+    real make_checkpointer() production code path, same reasoning.
+    """
+    def _build(adapter, llm_client):
+        conn = sqlite3.connect(":memory:", check_same_thread=False)
+        checkpointer = make_checkpointer(conn)
+        return build_generation_graph(adapter, llm_client, checkpointer)
+
+    return _build
+
+
+@pytest.fixture
+def run_generation_to_completion():
+    """
+    Factory fixture: run_generation_to_completion(app, request,
+    apply_answer="y"/"n", publish_answer="y"/"n") starts a fresh
+    generation run for one GenerationRequest and drives it through both
+    interrupts (apply, then publish) using the same
+    drive_to_completion() the fix pipeline's run_to_completion above
+    uses -- reused unmodified, per agent/generation.py's design.
+
+    Only one request per run (matching the "smallest working slice"
+    this feature was built to), so a single y/n per gate is enough --
+    unlike run_to_completion's per-issue/per-path dicts, which exist to
+    let several issues/pages in one run get different answers.
+    """
+    def _run(app, request, apply_answer="n", publish_answer="n"):
+        config = {"configurable": {"thread_id": str(uuid.uuid4())}}
+        result = app.invoke(
+            {"site": request.site, "request": request, "classified": []}, config=config
+        )
+
+        def get_answer(payload):
+            if payload.get("kind") == "publish_approval":
+                return publish_answer
+            return apply_answer
 
         return drive_to_completion(app, result, config, get_answer)
 

@@ -57,7 +57,7 @@ class AEMAdapter(ABC):
 
     Nothing else in the agent is allowed to know AEM-specific details
     (Sling paths, JCR nodes, GraphQL queries, etc.). Everything goes
-    through these four methods. This is what lets us build and test the
+    through these methods. This is what lets us build and test the
     whole agent today, and swap in a RealAEMAdapter later without
     touching any other file.
     """
@@ -88,4 +88,16 @@ class AEMAdapter(ABC):
     @abstractmethod
     def trigger_replication(self, site: str, path: str) -> bool:
         """Push a page from Author to Publish (production)."""
+        ...
+
+    @abstractmethod
+    def create_page(self, site: str, path: str, content: Dict[str, Any]) -> bool:
+        """
+        Create an entirely new page on Author at `path` with the given
+        structured content (e.g. {"title": ..., "body": ...}). Returns
+        success. Used only by the content-generation pipeline
+        (agent/generation.py), never by the fix pipeline (agent/graph.py)
+        -- fixing an issue only ever patches one field on a page that
+        already exists (update_field), it never creates one.
+        """
         ...

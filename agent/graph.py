@@ -1,3 +1,5 @@
+import functools
+
 from langgraph.graph import StateGraph, END
 from langgraph.types import interrupt
 from aem_adapter.base import AEMAdapter, AEMAdapterError, Issue
@@ -142,6 +144,155 @@ def _fix_missing_meta_description(adapter: AEMAdapter, llm_client: LLMClient, is
         valid=is_valid,
         notes=reason,
     )
+
+
+def publish(state: AgentState, adapter: AEMAdapter) -> AgentState:
+    """
+    The publish gate: a human always approves before anything reaches
+    Production, regardless of tier — including safe/review-tier
+    issues that were auto-applied to Author without any human
+    touching apply at all. This is a SEPARATE gate from apply's
+    tier-based one; every page with at least one applied fix ends up
+    here, no matter how lightly (or not at all) its Author-side
+    write was gated.
+
+    Grouped by page, not by issue: a page can have several fixed
+    issues, but there's one publish decision per page, not one per
+    fix — approving a page publishes everything that page's applied
+    fixes changed, together.
+
+    Same two-pass structure as apply(), for the same reason: this
+    node can call interrupt() once per pending page, in a loop, in
+    one node execution, and LangGraph replays the whole node from
+    the top on every resume. Any side effect placed before or
+    between interrupt() calls in that loop would replay too, once
+    per later resume in the same run — that's the exact
+    duplicate-trigger bug already found and fixed in apply() (see
+    its docstring). Pass 1 does nothing but collect decisions via
+    interrupt(); pass 2 — which only ever runs once every interrupt
+    collected above is already resolved — is where every
+    trigger_replication() call and every audit log entry actually
+    happens, exactly once per page.
+
+    publish_pending / human_approved_publish / human_denied_publish
+    are logged from main.py's driving loop, not from here, for the
+    same reason apply's equivalent events are: that loop is the only
+    place that observes each interrupt and each answer at the moment
+    it actually happens, not bunched to whenever the *last* pending
+    page in the run happens to be resolved.
+
+    published / publish_declined_by_human / publish_failed ARE
+    logged from pass 2 here (unlike apply, which never logs a
+    distinct "declined_by_human" audit event, relying on
+    main.py's "human_denied" as that issue's terminal entry).
+    Publishing to Production is the more consequential action, so
+    this trail deliberately records an explicit final outcome for
+    every page, not just the human's raw answer.
+
+    A standalone, module-level function (not a closure inside
+    build_graph()) specifically so agent/generation.py's content-
+    generation pipeline can add this exact same node, unmodified, to
+    its own separate graph -- see build_generation_graph() there. This
+    function only ever reads state["site"]/state["classified"]
+    generically (a list of {"issue", "fix", "apply_status"} dicts
+    grouped by page path) and calls adapter.trigger_replication(); it
+    has no idea, and needs no idea, whether a given entry came from a
+    detected-and-fixed issue or a freshly generated page, so there is
+    nothing here to special-case for the generation pipeline to reuse.
+    adapter is passed explicitly (not closed over) for exactly that
+    reason -- this function belongs to neither pipeline in particular.
+    """
+    applied_by_path: dict = {}
+    for entry in state["classified"]:
+        if entry.get("apply_status") == "applied":
+            applied_by_path.setdefault(entry["issue"].path, []).append(entry)
+
+    decisions = {}  # path -> bool
+
+    for path, entries in applied_by_path.items():
+        issue_ids = [e["issue"].issue_id for e in entries]
+        fixes = [
+            {
+                "issue_id": e["issue"].issue_id,
+                # issue_type rides along here purely as display metadata
+                # -- e.g. so main.py's _terminal_get_answer can render a
+                # page_generation entry's new_value readably (see
+                # format_draft_for_review() in agent/generation.py)
+                # without this function needing to know or care what
+                # that means. Generic for both pipelines: a fix-pipeline
+                # entry gets its ordinary issue_type here too.
+                "issue_type": e["issue"].issue_type,
+                "field_name": e["fix"].field_name,
+                "new_value": e["fix"].new_value,
+            }
+            for e in entries
+        ]
+        decision = interrupt(
+            {
+                "kind": "publish_approval",
+                "site": state["site"],
+                "path": path,
+                "issue_ids": issue_ids,
+                "fixes": fixes,
+                "prompt": (
+                    f"Approve publishing {path} to Production? "
+                    f"(fixes for {', '.join(issue_ids)}) (y/n): "
+                ),
+            }
+        )
+        decisions[path] = is_approved(decision)
+
+    for path, entries in applied_by_path.items():
+        issue_ids = [e["issue"].issue_id for e in entries]
+
+        if not decisions[path]:
+            for entry in entries:
+                entry["publish_status"] = "publish_declined_by_human"
+            for issue_id in issue_ids:
+                log_event(
+                    state["site"], issue_id, "publish_declined_by_human",
+                    f"human denied publishing {path}",
+                    reason="publish requires human sign-off regardless of tier",
+                )
+            print(f"[publish] {path} -> publish_declined_by_human")
+            continue
+
+        try:
+            success = adapter.trigger_replication(state["site"], path)
+        except AEMAdapterError as exc:
+            for entry in entries:
+                entry["publish_status"] = "needs_human_fix"
+            for issue_id in issue_ids:
+                log_event(
+                    state["site"], issue_id, "needs_human_fix",
+                    f"adapter.trigger_replication raised for {path}",
+                    reason=f"adapter error: {exc}",
+                )
+            print(f"[publish] {path} -> needs_human_fix (adapter error)")
+            continue
+        if not success:
+            for entry in entries:
+                entry["publish_status"] = "publish_failed"
+            for issue_id in issue_ids:
+                log_event(
+                    state["site"], issue_id, "publish_failed",
+                    f"trigger_replication failed for {path}",
+                    reason="adapter reported the publish did not succeed",
+                )
+            print(f"[publish] {path} -> publish_failed")
+            continue
+
+        for entry in entries:
+            entry["publish_status"] = "published"
+        for issue_id in issue_ids:
+            log_event(
+                state["site"], issue_id, "published",
+                f"published {path} to Production",
+                reason="approved by human",
+            )
+        print(f"[publish] {path} -> published")
+
+    return state
 
 
 def build_graph(adapter: AEMAdapter, llm_client: LLMClient, checkpointer):
@@ -441,139 +592,16 @@ def build_graph(adapter: AEMAdapter, llm_client: LLMClient, checkpointer):
 
         return state
 
-    def publish(state: AgentState) -> AgentState:
-        """
-        The publish gate: a human always approves before anything reaches
-        Production, regardless of tier — including safe/review-tier
-        issues that were auto-applied to Author without any human
-        touching apply at all. This is a SEPARATE gate from apply's
-        tier-based one; every page with at least one applied fix ends up
-        here, no matter how lightly (or not at all) its Author-side
-        write was gated.
-
-        Grouped by page, not by issue: a page can have several fixed
-        issues, but there's one publish decision per page, not one per
-        fix — approving a page publishes everything that page's applied
-        fixes changed, together.
-
-        Same two-pass structure as apply(), for the same reason: this
-        node can call interrupt() once per pending page, in a loop, in
-        one node execution, and LangGraph replays the whole node from
-        the top on every resume. Any side effect placed before or
-        between interrupt() calls in that loop would replay too, once
-        per later resume in the same run — that's the exact
-        duplicate-trigger bug already found and fixed in apply() (see
-        its docstring). Pass 1 does nothing but collect decisions via
-        interrupt(); pass 2 — which only ever runs once every interrupt
-        collected above is already resolved — is where every
-        trigger_replication() call and every audit log entry actually
-        happens, exactly once per page.
-
-        publish_pending / human_approved_publish / human_denied_publish
-        are logged from main.py's driving loop, not from here, for the
-        same reason apply's equivalent events are: that loop is the only
-        place that observes each interrupt and each answer at the moment
-        it actually happens, not bunched to whenever the *last* pending
-        page in the run happens to be resolved.
-
-        published / publish_declined_by_human / publish_failed ARE
-        logged from pass 2 here (unlike apply, which never logs a
-        distinct "declined_by_human" audit event, relying on
-        main.py's "human_denied" as that issue's terminal entry).
-        Publishing to Production is the more consequential action, so
-        this trail deliberately records an explicit final outcome for
-        every page, not just the human's raw answer.
-        """
-        applied_by_path: dict = {}
-        for entry in state["classified"]:
-            if entry.get("apply_status") == "applied":
-                applied_by_path.setdefault(entry["issue"].path, []).append(entry)
-
-        decisions = {}  # path -> bool
-
-        for path, entries in applied_by_path.items():
-            issue_ids = [e["issue"].issue_id for e in entries]
-            fixes = [
-                {
-                    "issue_id": e["issue"].issue_id,
-                    "field_name": e["fix"].field_name,
-                    "new_value": e["fix"].new_value,
-                }
-                for e in entries
-            ]
-            decision = interrupt(
-                {
-                    "kind": "publish_approval",
-                    "site": state["site"],
-                    "path": path,
-                    "issue_ids": issue_ids,
-                    "fixes": fixes,
-                    "prompt": (
-                        f"Approve publishing {path} to Production? "
-                        f"(fixes for {', '.join(issue_ids)}) (y/n): "
-                    ),
-                }
-            )
-            decisions[path] = is_approved(decision)
-
-        for path, entries in applied_by_path.items():
-            issue_ids = [e["issue"].issue_id for e in entries]
-
-            if not decisions[path]:
-                for entry in entries:
-                    entry["publish_status"] = "publish_declined_by_human"
-                for issue_id in issue_ids:
-                    log_event(
-                        state["site"], issue_id, "publish_declined_by_human",
-                        f"human denied publishing {path}",
-                        reason="publish requires human sign-off regardless of tier",
-                    )
-                print(f"[publish] {path} -> publish_declined_by_human")
-                continue
-
-            try:
-                success = adapter.trigger_replication(state["site"], path)
-            except AEMAdapterError as exc:
-                for entry in entries:
-                    entry["publish_status"] = "needs_human_fix"
-                for issue_id in issue_ids:
-                    log_event(
-                        state["site"], issue_id, "needs_human_fix",
-                        f"adapter.trigger_replication raised for {path}",
-                        reason=f"adapter error: {exc}",
-                    )
-                print(f"[publish] {path} -> needs_human_fix (adapter error)")
-                continue
-            if not success:
-                for entry in entries:
-                    entry["publish_status"] = "publish_failed"
-                for issue_id in issue_ids:
-                    log_event(
-                        state["site"], issue_id, "publish_failed",
-                        f"trigger_replication failed for {path}",
-                        reason="adapter reported the publish did not succeed",
-                    )
-                print(f"[publish] {path} -> publish_failed")
-                continue
-
-            for entry in entries:
-                entry["publish_status"] = "published"
-            for issue_id in issue_ids:
-                log_event(
-                    state["site"], issue_id, "published",
-                    f"published {path} to Production",
-                    reason="approved by human",
-                )
-            print(f"[publish] {path} -> published")
-
-        return state
-
     graph = StateGraph(AgentState)
     graph.add_node("detect", detect)
     graph.add_node("classify", classify)
     graph.add_node("fix", fix)
     graph.add_node("apply", apply)
-    graph.add_node("publish", publish)
+    # functools.partial, not the bare function, because publish() is now
+    # a module-level function (see its own docstring) shared with
+    # agent/generation.py's build_generation_graph() -- adapter has to
+    # be bound explicitly here since publish() no longer closes over it.
+    graph.add_node("publish", functools.partial(publish, adapter=adapter))
     graph.set_entry_point("detect")
     graph.add_edge("detect", "classify")
     graph.add_edge("classify", "fix")

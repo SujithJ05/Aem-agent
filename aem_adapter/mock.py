@@ -134,3 +134,16 @@ class MockAEMAdapter(AEMAdapter):
     def trigger_replication(self, site: str, path: str) -> bool:
         print(f"    [MOCK REPLICATE] {path} pushed to Publish")
         return True
+
+    def create_page(self, site: str, path: str, content: Dict[str, Any]) -> bool:
+        """
+        Creates a brand-new page in the mock's _pages store. Deliberately
+        does NOT touch _issues, unlike update_field() -- creating a page
+        isn't "resolving" a detected issue the way writing a corrected
+        field is; the fix and generation pipelines are parallel, not
+        connected (see agent/generation.py), and this mock's issue-
+        resolving realism for one must not leak into the other.
+        """
+        print(f"    [MOCK CREATE PAGE] {path} ({site}) <- {content!r}")
+        self._pages[path] = dict(content)
+        return True
